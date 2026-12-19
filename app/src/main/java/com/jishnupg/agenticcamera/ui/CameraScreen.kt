@@ -1,12 +1,17 @@
 package com.jishnupg.agenticcamera.ui
 
 import android.content.ContentValues
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.net.Uri
 import android.provider.MediaStore
 import android.util.Size
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
-import android.widget.Toast
 import androidx.camera.core.*
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.foundation.background
@@ -28,8 +33,11 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import com.jishnupg.agenticcamera.agent.AiAgentAnalyzer
+import com.jishnupg.agenticcamera.camera.CameraCapabilityProbe
 import com.jishnupg.agenticcamera.camera.ProCameraController
-import com.jishnupg.agenticcamera.processing.BurstSpike
+import com.jishnupg.agenticcamera.processing.EnhancerEngine
+import com.jishnupg.agenticcamera.processing.LightCraftAutoGrader
+import com.jishnupg.agenticcamera.processing.LiteRtBenchmark
 import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.concurrent.Executors
@@ -38,13 +46,23 @@ import java.util.concurrent.Executors
 fun CameraScreen() {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    val mainExecutor = remember(context) { ContextCompat.getMainExecutor(context) }
     val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
 
     var imageCapture by remember { mutableStateOf<ImageCapture?>(null) }
-    var proController by remember { mutableStateOf<ProCameraController?>(null) }
+    var activeCamera by remember { mutableStateOf<Camera?>(null) }
+    var currentZoom by remember { mutableStateOf(1f) }
+    var lastSavedUri by remember { mutableStateOf<Uri?>(null) }
     var agentEnabled by remember { mutableStateOf(true) }
     var telemetryText by remember { mutableStateOf("AI Agent: Initializing...") }
-    var statusText by remember { mutableStateOf("Tap shutter for 4-frame Burst Spike") }
+    var statusText by remember { mutableStateOf("Ready • Full-Res Quality Mode") }
+    var beforeBitmap by remember { mutableStateOf<Bitmap?>(null) }
+    var afterBitmap by remember { mutableStateOf<Bitmap?>(null) }
+    var showPreview by remember { mutableStateOf(false) }
+
+    DisposableEffect(Unit) {
+        onDispose { analysisExecutor.shutdown() }
+    }
 
     Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
         AndroidView(
@@ -58,13 +76,25 @@ fun CameraScreen() {
                     val preview = Preview.Builder().build().also {
                         it.surfaceProvider = previewView.surfaceProvider
                     }
+
+                    // Full-resolution sensor capture (12-16 MP native, zero zoom pixelation).
                     val capture = ImageCapture.Builder()
-                        .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+                        .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
+                        .setJpegQuality(96)
                         .build()
                     imageCapture = capture
 
+                    // Lightweight 640x480 analysis stream strictly for the live AI Agent HUD.
+                    val analysisRes = ResolutionSelector.Builder()
+                        .setResolutionStrategy(
+                            ResolutionStrategy(
+                                Size(640, 480),
+                                ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER
+                            )
+                        )
+                        .build()
                     val analysis = ImageAnalysis.Builder()
-                        .setTargetResolution(Size(160, 120))
+                        .setResolutionSelector(analysisRes)
                         .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                         .build()
 
@@ -76,22 +106,23 @@ fun CameraScreen() {
                         capture,
                         analysis
                     )
+                    activeCamera = camera
 
                     val controller = ProCameraController(camera)
-                    proController = controller
-
                     analysis.setAnalyzer(
                         analysisExecutor,
-                        AiAgentAnalyzer(150L) { m ->
+                        AiAgentAnalyzer(180L) { m ->
                             val ev = if (agentEnabled) controller.stepAgent(m) else 0
-                            telemetryText = String.format(
+                            val action = if (agentEnabled) controller.lastAction else "OFF"
+                            val text = String.format(
                                 Locale.US,
-                                "Luma: %.0f | Clip: %.1f%% | Sharp: %.0f | EV: %d",
+                                "Luma: %.0f | Clip: %.1f%% | EV: %+d | %s",
                                 m.meanBrightness,
                                 m.clippedWhitesPct,
-                                m.sharpnessScore,
-                                ev
+                                ev,
+                                action
                             )
+                            mainExecutor.execute { telemetryText = text }
                         }
                     )
 
@@ -118,7 +149,7 @@ fun CameraScreen() {
                         }
                         true
                     }
-                }, ContextCompat.getMainExecutor(ctx))
+                }, mainExecutor)
 
                 previewView
             }
@@ -139,21 +170,92 @@ fun CameraScreen() {
                     .padding(horizontal = 10.dp, vertical = 4.dp)
             )
             Spacer(modifier = Modifier.height(6.dp))
-            Button(onClick = { agentEnabled = !agentEnabled }) {
-                Text(if (agentEnabled) "AI Agent: ON" else "AI Agent: OFF")
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = { agentEnabled = !agentEnabled }) {
+                    Text(if (agentEnabled) "AI Agent: ON" else "AI Agent: OFF")
+                }
+                Button(onClick = {
+                    statusText = "Probing Camera2 + LiteRT GPU..."
+                    analysisExecutor.execute {
+                        val cap = CameraCapabilityProbe.probeBackCamera(context)
+                        val res = LiteRtBenchmark.run(context)
+                        mainExecutor.execute {
+                            statusText = "${cap.summary}\n${res.message}"
+                        }
+                    }
+                }) {
+                    Text("Probe")
+                }
+            }
+        }
+
+        Row(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(bottom = 205.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            listOf(1f, 2f, 4f, 6f).forEach { z ->
+                val selected = kotlin.math.abs(currentZoom - z) < 0.2f
+                Text(
+                    text = "${z.toInt()}x",
+                    color = if (selected) Color.Black else Color.White,
+                    fontSize = 12.sp,
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(if (selected) Color.Yellow else Color.Black.copy(alpha = 0.65f))
+                        .clickable {
+                            val cam = activeCamera ?: return@clickable
+                            val state = cam.cameraInfo.zoomState.value ?: return@clickable
+                            val clamped = z.coerceIn(state.minZoomRatio, state.maxZoomRatio)
+                            cam.cameraControl.setZoomRatio(clamped)
+                            currentZoom = clamped
+                        }
+                        .padding(horizontal = 12.dp, vertical = 6.dp)
+                )
             }
         }
 
         Text(
             text = statusText,
             color = Color.Yellow,
-            fontSize = 12.sp,
+            fontSize = 11.sp,
             modifier = Modifier
                 .align(Alignment.BottomCenter)
-                .padding(bottom = 140.dp)
+                .padding(bottom = 148.dp, start = 16.dp, end = 16.dp)
                 .background(Color.Black.copy(alpha = 0.7f))
                 .padding(horizontal = 10.dp, vertical = 4.dp)
         )
+
+        if (lastSavedUri != null) {
+            Button(
+                onClick = {
+                    val uri = lastSavedUri ?: return@Button
+                    val share = Intent(Intent.ACTION_SEND).apply {
+                        type = "image/jpeg"
+                        putExtra(Intent.EXTRA_STREAM, uri)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    context.startActivity(Intent.createChooser(share, "Open / Edit in LightCraft"))
+                },
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(start = 20.dp, bottom = 60.dp)
+            ) {
+                Text("Edit")
+            }
+        }
+
+        if (afterBitmap != null) {
+            Button(
+                onClick = { showPreview = true },
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(end = 24.dp, bottom = 60.dp)
+            ) {
+                Text("Compare")
+            }
+        }
 
         Box(
             modifier = Modifier
@@ -167,10 +269,11 @@ fun CameraScreen() {
                 .background(Color.White)
                 .clickable {
                     val capture = imageCapture ?: return@clickable
-                    val name = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US)
+                    val thermal = LiteRtBenchmark.thermalStatusLabel(context)
+                    val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US)
                         .format(System.currentTimeMillis())
                     val values = ContentValues().apply {
-                        put(MediaStore.MediaColumns.DISPLAY_NAME, "IMG_$name")
+                        put(MediaStore.MediaColumns.DISPLAY_NAME, "PRO_$stamp")
                         put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
                         put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/AgenticCamera")
                     }
@@ -180,25 +283,58 @@ fun CameraScreen() {
                         values
                     ).build()
 
-                    statusText = "Capturing..."
+                    val startMs = System.currentTimeMillis()
+                    statusText = "Capturing full-res • Thermal: $thermal..."
                     capture.takePicture(
                         options,
-                        ContextCompat.getMainExecutor(context),
+                        mainExecutor,
                         object : ImageCapture.OnImageSavedCallback {
                             override fun onImageSaved(output: ImageCapture.OutputFileResults) {
-                                statusText = "Saved"
-                                statusText = "Running 4-frame burst..."
-                                BurstSpike.run(capture, analysisExecutor) { totalMs, gapsMs, info ->
-                                    statusText = "Burst: ${totalMs}ms | Gaps: $gapsMs | $info"
+                                val elapsedMs = System.currentTimeMillis() - startMs
+                                val uri = output.savedUri
+                                if (uri != null) {
+                                    analysisExecutor.execute {
+                                        val opts = BitmapFactory.Options().apply { inSampleSize = 4 }
+                                        val previewBmp = context.contentResolver.openInputStream(uri)?.use {
+                                            BitmapFactory.decodeStream(it, null, opts)
+                                        }
+                                        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                                        context.contentResolver.openInputStream(uri)?.use {
+                                            BitmapFactory.decodeStream(it, null, bounds)
+                                        }
+                                        val recipe = previewBmp?.let {
+                                            LightCraftAutoGrader.analyze(it, currentZoom)
+                                        }
+                                        val enhanced = previewBmp?.let {
+                                            EnhancerEngine.enhanceIfModelPresent(context, it)
+                                        }
+                                        mainExecutor.execute {
+                                            lastSavedUri = uri
+                                            beforeBitmap = previewBmp
+                                            afterBitmap = enhanced?.bitmap ?: previewBmp
+                                            val recipeText = recipe?.toSummary() ?: ""
+                                            statusText = "Saved ${bounds.outWidth}x${bounds.outHeight} in ${elapsedMs}ms | Thermal: $thermal\n$recipeText"
+                                        }
+                                    }
+                                } else {
+                                    statusText = "Saved in ${elapsedMs}ms | Thermal: $thermal"
                                 }
                             }
 
                             override fun onError(exc: ImageCaptureException) {
-                                statusText = "Error: ${exc.message}"
+                                statusText = "Capture error: ${exc.message}"
                             }
                         }
                     )
                 }
         )
+
+        if (showPreview) {
+            BeforeAfterOverlay(
+                beforeBitmap = beforeBitmap,
+                afterBitmap = afterBitmap,
+                onDismiss = { showPreview = false }
+            )
+        }
     }
 }

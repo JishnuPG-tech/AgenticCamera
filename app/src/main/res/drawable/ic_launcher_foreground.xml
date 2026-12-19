@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Outer precision aperture ring -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M54,28a26,26 0,1 0,0 52a26,26 0,1 0,0 -52z"
+        android:strokeColor="#E2E8F0"
+        android:strokeWidth="2.8" />
+
+    <!-- Minimal aperture blades (4 symmetric arcs) -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M54,32 A22,22 0 0,1 74,45"
+        android:strokeColor="#38BDF8"
+        android:strokeLineCap="round"
+        android:strokeWidth="2.4" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M76,54 A22,22 0 0,1 63,74"
+        android:strokeColor="#E2E8F0"
+        android:strokeLineCap="round"
+        android:strokeWidth="2.4" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M54,76 A22,22 0 0,1 34,63"
+        android:strokeColor="#38BDF8"
+        android:strokeLineCap="round"
+        android:strokeWidth="2.4" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M32,54 A22,22 0 0,1 45,34"
+        android:strokeColor="#E2E8F0"
+        android:strokeLineCap="round"
+        android:strokeWidth="2.4" />
+
+    <!-- Inner AI sensor lens ring -->
+    <path
+        android:fillColor="#0F172A"
+        android:pathData="M54,42a12,12 0,1 0,0 24a12,12 0,1 0,0 -24z"
+        android:strokeColor="#38BDF8"
+        android:strokeWidth="2" />
+
+    <!-- Optical core dot (autonomous agent eye) -->
+    <path
+        android:fillColor="#38BDF8"
+        android:pathData="M54,49a5,5 0,1 0,0 10a5,5 0,1 0,0 -10z" />
+
+    <!-- Crisp specular lens glint -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M57.5,46a1.8,1.8 0,1 0,0 3.6a1.8,1.8 0,1 0,0 -3.6z" />
+</vector>

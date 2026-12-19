@@ -17,24 +17,36 @@ class ProCameraController(private val camera: Camera) {
     private var currentEvIndex = 0
     private var pausedUntilMs = 0L
 
+    @Volatile
+    var lastAction: String = "HOLD"
+        private set
+
     fun pauseForUserAction(durationMs: Long = 2000L) {
         pausedUntilMs = System.currentTimeMillis() + durationMs
+        lastAction = "PAUSED"
     }
 
     @OptIn(ExperimentalCamera2Interop::class)
     fun stepAgent(metrics: FrameMetrics): Int {
-        if (System.currentTimeMillis() < pausedUntilMs) return currentEvIndex
+        if (System.currentTimeMillis() < pausedUntilMs) {
+            lastAction = "PAUSED"
+            return currentEvIndex
+        }
 
         val evRange = camera.cameraInfo.exposureState.exposureCompensationRange
-        val minEv = evRange.lower
-        val maxEv = evRange.upper
+        // Keep autonomous EV nudges within a balanced range so the camera
+        // doesn't swing to extreme dark/bright stops on high-contrast scenes.
+        val minEv = evRange.lower.coerceAtLeast(-4)
+        val maxEv = evRange.upper.coerceAtMost(4)
 
-        // Highlight-protecting metering + hysteresis
-        val targetDelta = when {
-            metrics.clippedWhitesPct > 2.0f -> -1
-            metrics.meanBrightness < 85f && metrics.clippedWhitesPct < 1.0f -> 1
-            metrics.meanBrightness > 165f -> -1
-            else -> 0
+        // Balanced metering with hysteresis: avoids pinning EV at min when small
+        // specular highlights (e.g., screen text) coexist with a dark scene.
+        val (targetDelta, reason) = when {
+            metrics.clippedWhitesPct > 4.0f -> -1 to "PROTECT"
+            metrics.meanBrightness > 170f -> -1 to "DIM"
+            metrics.meanBrightness < 65f && metrics.clippedWhitesPct < 3.5f -> 1 to "BOOST"
+            metrics.meanBrightness < 95f && metrics.clippedWhitesPct < 1.5f -> 1 to "BOOST"
+            else -> 0 to "HOLD"
         }
 
         if (targetDelta != 0) {
@@ -42,7 +54,12 @@ class ProCameraController(private val camera: Camera) {
             if (nextEv != currentEvIndex) {
                 currentEvIndex = nextEv
                 camera.cameraControl.setExposureCompensationIndex(currentEvIndex)
+                lastAction = reason
+            } else {
+                lastAction = if (currentEvIndex == maxEv) "MAX EV" else "MIN EV"
             }
+        } else {
+            lastAction = "HOLD"
         }
         return currentEvIndex
     }

@@ -51,4 +51,12 @@ dependencies {
     implementation("androidx.camera:camera-camera2:$cameraxVersion")
     implementation("androidx.camera:camera-lifecycle:$cameraxVersion")
     implementation("androidx.camera:camera-view:$cameraxVersion")
+
+    // Phase 0 Spike 2: Google LiteRT (TFLite) + GPU Delegate
+    val litertVersion = "1.1.2"
+    implementation("com.google.ai.edge.litert:litert:$litertVersion")
+    implementation("com.google.ai.edge.litert:litert-gpu:$litertVersion")
+
+    // Stage 4: Background processing queue
+    implementation("androidx.work:work-runtime-ktx:2.10.0")
 }
