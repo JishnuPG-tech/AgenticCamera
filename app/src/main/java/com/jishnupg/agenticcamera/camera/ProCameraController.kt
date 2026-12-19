@@ -1,7 +1,9 @@
 package com.jishnupg.agenticcamera.camera
 
+import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.CaptureResult
+import android.hardware.camera2.TotalCaptureResult
 import androidx.annotation.OptIn
 import androidx.camera.camera2.interop.Camera2CameraControl
 import androidx.camera.camera2.interop.CaptureRequestOptions
@@ -39,6 +41,21 @@ class ProCameraController(private val camera: Camera) {
     var actualEvIndex: Int = 0
         private set
 
+    /**
+     * Attach via Camera2Interop.Extender.setSessionCaptureCallback() so EV, ISO,
+     * and shutter values are read back from real hardware CaptureResults.
+     */
+    val captureCallback: CameraCaptureSession.CaptureCallback =
+        object : CameraCaptureSession.CaptureCallback() {
+            override fun onCaptureCompleted(
+                session: CameraCaptureSession,
+                request: CaptureRequest,
+                result: TotalCaptureResult
+            ) {
+                updateFromCaptureResult(result)
+            }
+        }
+
     fun pauseForUserAction(durationMs: Long = 2000L) {
         pausedUntilMs = System.currentTimeMillis() + durationMs
         pendingDirection = 0
@@ -65,9 +82,12 @@ class ProCameraController(private val camera: Camera) {
             return currentEvIndex
         }
 
-        val evRange = camera.cameraInfo.exposureState.exposureCompensationRange
-        val minEv = evRange.lower.coerceAtLeast(-4)
-        val maxEv = evRange.upper.coerceAtMost(4)
+        val evState = camera.cameraInfo.exposureState
+        val evRange = evState.exposureCompensationRange
+        val step = evState.exposureCompensationStep.toFloat().coerceAtLeast(0.1f)
+        val maxSteps = (2.0f / step).toInt().coerceAtLeast(4)
+        val minEv = evRange.lower.coerceAtLeast(-maxSteps)
+        val maxEv = evRange.upper.coerceAtMost(maxSteps)
 
         val (targetDelta, reason) = if (useNewRules) {
             val isNightLights = metrics.meanBrightness < 70f && metrics.clippedWhitesPct in 2.0f..6.0f

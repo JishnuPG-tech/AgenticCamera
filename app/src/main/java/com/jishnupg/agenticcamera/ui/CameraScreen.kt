@@ -9,6 +9,9 @@ import android.provider.MediaStore
 import android.util.Size
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
+import androidx.annotation.OptIn
+import androidx.camera.camera2.interop.Camera2Interop
+import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.*
 import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.core.resolutionselector.ResolutionStrategy
@@ -19,7 +22,9 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -32,16 +37,25 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
+import com.jishnupg.agenticcamera.agent.AgentSettings
 import com.jishnupg.agenticcamera.agent.AiAgentAnalyzer
 import com.jishnupg.agenticcamera.camera.CameraCapabilityProbe
 import com.jishnupg.agenticcamera.camera.ProCameraController
+import com.jishnupg.agenticcamera.processing.BurstProcessWorker
 import com.jishnupg.agenticcamera.processing.EnhancerEngine
 import com.jishnupg.agenticcamera.processing.LightCraftAutoGrader
 import com.jishnupg.agenticcamera.processing.LiteRtBenchmark
+import com.jishnupg.agenticcamera.processing.LocalToneMapper
+import com.jishnupg.agenticcamera.processing.ZoomSuperResEngine
+import com.jishnupg.agenticcamera.util.AgentPerf
+import com.jishnupg.agenticcamera.util.ThermalGuard
+import java.io.File
+import java.io.FileOutputStream
 import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.concurrent.Executors
 
+@OptIn(ExperimentalCamera2Interop::class)
 @Composable
 fun CameraScreen() {
     val context = LocalContext.current
@@ -51,11 +65,15 @@ fun CameraScreen() {
 
     var imageCapture by remember { mutableStateOf<ImageCapture?>(null) }
     var activeCamera by remember { mutableStateOf<Camera?>(null) }
+    var activeController by remember { mutableStateOf<ProCameraController?>(null) }
     var currentZoom by remember { mutableStateOf(1f) }
     var lastSavedUri by remember { mutableStateOf<Uri?>(null) }
     var agentEnabled by remember { mutableStateOf(true) }
+    var settings by remember { mutableStateOf(AgentSettings()) }
+    var showSettings by remember { mutableStateOf(false) }
+
     var telemetryText by remember { mutableStateOf("AI Agent: Initializing...") }
-    var statusText by remember { mutableStateOf("Ready • Full-Res Quality Mode") }
+    var statusText by remember { mutableStateOf("Ready • Step 6 End-to-End Pipeline") }
     var beforeBitmap by remember { mutableStateOf<Bitmap?>(null) }
     var afterBitmap by remember { mutableStateOf<Bitmap?>(null) }
     var showPreview by remember { mutableStateOf(false) }
@@ -73,18 +91,30 @@ fun CameraScreen() {
 
                 cameraProviderFuture.addListener({
                     val cameraProvider = cameraProviderFuture.get()
-                    val preview = Preview.Builder().build().also {
+                    var controllerRef: ProCameraController? = null
+
+                    val previewBuilder = Preview.Builder()
+                    Camera2Interop.Extender(previewBuilder).setSessionCaptureCallback(
+                        object : android.hardware.camera2.CameraCaptureSession.CaptureCallback() {
+                            override fun onCaptureCompleted(
+                                session: android.hardware.camera2.CameraCaptureSession,
+                                request: android.hardware.camera2.CaptureRequest,
+                                result: android.hardware.camera2.TotalCaptureResult
+                            ) {
+                                controllerRef?.updateFromCaptureResult(result)
+                            }
+                        }
+                    )
+                    val preview = previewBuilder.build().also {
                         it.surfaceProvider = previewView.surfaceProvider
                     }
 
-                    // Full-resolution sensor capture (12-16 MP native, zero zoom pixelation).
                     val capture = ImageCapture.Builder()
                         .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
                         .setJpegQuality(96)
                         .build()
                     imageCapture = capture
 
-                    // Lightweight 640x480 analysis stream strictly for the live AI Agent HUD.
                     val analysisRes = ResolutionSelector.Builder()
                         .setResolutionStrategy(
                             ResolutionStrategy(
@@ -109,14 +139,24 @@ fun CameraScreen() {
                     activeCamera = camera
 
                     val controller = ProCameraController(camera)
+                    controllerRef = controller
+                    activeController = controller
+
                     analysis.setAnalyzer(
                         analysisExecutor,
                         AiAgentAnalyzer(180L) { m ->
-                            val ev = if (agentEnabled) controller.stepAgent(m) else 0
+                            val ev = if (agentEnabled) {
+                                controller.stepAgent(m, useNewRules = settings.useNewAgent)
+                            } else {
+                                controller.actualEvIndex
+                            }
                             val action = if (agentEnabled) controller.lastAction else "OFF"
+                            val iso = controller.actualIso
                             val text = String.format(
                                 Locale.US,
-                                "Luma: %.0f | Clip: %.1f%% | EV: %+d | %s",
+                                "%s | ISO:%d | Luma:%.0f | Clip:%.1f%% | EV:%+d | %s",
+                                m.scene.label,
+                                iso,
                                 m.meanBrightness,
                                 m.clippedWhitesPct,
                                 ev,
@@ -134,6 +174,7 @@ fun CameraScreen() {
                                 val nextRatio = (zoomState.zoomRatio * detector.scaleFactor)
                                     .coerceIn(zoomState.minZoomRatio, zoomState.maxZoomRatio)
                                 camera.cameraControl.setZoomRatio(nextRatio)
+                                currentZoom = nextRatio
                                 return true
                             }
                         }
@@ -158,21 +199,21 @@ fun CameraScreen() {
         Column(
             modifier = Modifier
                 .align(Alignment.TopCenter)
-                .padding(top = 40.dp),
+                .padding(top = 36.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             Text(
                 text = telemetryText,
                 color = Color.Green,
-                fontSize = 12.sp,
+                fontSize = 11.sp,
                 modifier = Modifier
-                    .background(Color.Black.copy(alpha = 0.65f))
-                    .padding(horizontal = 10.dp, vertical = 4.dp)
+                    .background(Color.Black.copy(alpha = 0.7f))
+                    .padding(horizontal = 8.dp, vertical = 4.dp)
             )
             Spacer(modifier = Modifier.height(6.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 Button(onClick = { agentEnabled = !agentEnabled }) {
-                    Text(if (agentEnabled) "AI Agent: ON" else "AI Agent: OFF")
+                    Text(if (agentEnabled) "AI: ON" else "AI: OFF", fontSize = 12.sp)
                 }
                 Button(onClick = {
                     statusText = "Probing Camera2 + LiteRT GPU..."
@@ -184,7 +225,34 @@ fun CameraScreen() {
                         }
                     }
                 }) {
-                    Text("Probe")
+                    Text("Probe", fontSize = 12.sp)
+                }
+                Button(onClick = { showSettings = !showSettings }) {
+                    Text("Toggles", fontSize = 12.sp)
+                }
+            }
+        }
+
+        if (showSettings) {
+            Column(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 126.dp, start = 20.dp, end = 20.dp)
+                    .background(Color.Black.copy(alpha = 0.85f), RoundedCornerShape(12.dp))
+                    .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                ToggleRow("New Agent Rules", settings.useNewAgent) {
+                    settings = settings.copy(useNewAgent = it)
+                }
+                ToggleRow("Local Tone Map", settings.useLocalToneMap) {
+                    settings = settings.copy(useLocalToneMap = it)
+                }
+                ToggleRow("Zoom Super-Res", settings.useZoomSuperRes) {
+                    settings = settings.copy(useZoomSuperRes = it)
+                }
+                ToggleRow("Keep Original", settings.keepOriginal) {
+                    settings = settings.copy(keepOriginal = it)
                 }
             }
         }
@@ -192,7 +260,7 @@ fun CameraScreen() {
         Row(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
-                .padding(bottom = 205.dp),
+                .padding(bottom = 212.dp),
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             listOf(1f, 2f, 4f, 6f).forEach { z ->
@@ -223,7 +291,7 @@ fun CameraScreen() {
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .padding(bottom = 148.dp, start = 16.dp, end = 16.dp)
-                .background(Color.Black.copy(alpha = 0.7f))
+                .background(Color.Black.copy(alpha = 0.72f))
                 .padding(horizontal = 10.dp, vertical = 4.dp)
         )
 
@@ -269,11 +337,11 @@ fun CameraScreen() {
                 .background(Color.White)
                 .clickable {
                     val capture = imageCapture ?: return@clickable
-                    val thermal = LiteRtBenchmark.thermalStatusLabel(context)
+                    val thermalPolicy = ThermalGuard.currentPolicy(context, 4)
                     val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US)
                         .format(System.currentTimeMillis())
                     val values = ContentValues().apply {
-                        put(MediaStore.MediaColumns.DISPLAY_NAME, "PRO_$stamp")
+                        put(MediaStore.MediaColumns.DISPLAY_NAME, "ORIG_$stamp")
                         put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
                         put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/AgenticCamera")
                     }
@@ -283,41 +351,67 @@ fun CameraScreen() {
                         values
                     ).build()
 
-                    val startMs = System.currentTimeMillis()
-                    statusText = "Capturing full-res • Thermal: $thermal..."
+                    val tCaptureStart = System.currentTimeMillis()
+                    statusText = "Capturing (${thermalPolicy.statusLabel})..."
                     capture.takePicture(
                         options,
                         mainExecutor,
                         object : ImageCapture.OnImageSavedCallback {
                             override fun onImageSaved(output: ImageCapture.OutputFileResults) {
-                                val elapsedMs = System.currentTimeMillis() - startMs
-                                val uri = output.savedUri
-                                if (uri != null) {
-                                    analysisExecutor.execute {
-                                        val opts = BitmapFactory.Options().apply { inSampleSize = 4 }
-                                        val previewBmp = context.contentResolver.openInputStream(uri)?.use {
-                                            BitmapFactory.decodeStream(it, null, opts)
-                                        }
-                                        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                                        context.contentResolver.openInputStream(uri)?.use {
-                                            BitmapFactory.decodeStream(it, null, bounds)
-                                        }
-                                        val recipe = previewBmp?.let {
-                                            LightCraftAutoGrader.analyze(it, currentZoom)
-                                        }
-                                        val enhanced = previewBmp?.let {
-                                            EnhancerEngine.enhanceIfModelPresent(context, it)
-                                        }
-                                        mainExecutor.execute {
-                                            lastSavedUri = uri
-                                            beforeBitmap = previewBmp
-                                            afterBitmap = enhanced?.bitmap ?: previewBmp
-                                            val recipeText = recipe?.toSummary() ?: ""
-                                            statusText = "Saved ${bounds.outWidth}x${bounds.outHeight} in ${elapsedMs}ms | Thermal: $thermal\n$recipeText"
-                                        }
+                                val captureMs = System.currentTimeMillis() - tCaptureStart
+                                AgentPerf.logStage(context, "Capture", captureMs, "zoom=${currentZoom}x")
+                                val uri = output.savedUri ?: return
+
+                                analysisExecutor.execute {
+                                    val opts = BitmapFactory.Options().apply { inSampleSize = 2 }
+                                    val originalBmp = context.contentResolver.openInputStream(uri)?.use {
+                                        BitmapFactory.decodeStream(it, null, opts)
+                                    } ?: return@execute
+
+                                    var workBmp = originalBmp
+                                    var toneMs = 0L
+                                    if (settings.useLocalToneMap) {
+                                        val t0 = System.currentTimeMillis()
+                                        workBmp = LocalToneMapper.applyToBitmap(workBmp, settings.shadowLiftStrength)
+                                        toneMs = System.currentTimeMillis() - t0
+                                        AgentPerf.logStage(context, "LocalToneMap", toneMs)
                                     }
-                                } else {
-                                    statusText = "Saved in ${elapsedMs}ms | Thermal: $thermal"
+
+                                    var zoomLabel = "1x"
+                                    var zoomMs = 0L
+                                    if (settings.useZoomSuperRes && currentZoom > 1.05f) {
+                                        val t0 = System.currentTimeMillis()
+                                        val zr = ZoomSuperResEngine.cropAndEnhance(workBmp, currentZoom)
+                                        if (workBmp !== originalBmp && zr.bitmap !== workBmp) workBmp.recycle()
+                                        workBmp = zr.bitmap
+                                        zoomLabel = zr.label
+                                        zoomMs = System.currentTimeMillis() - t0
+                                        AgentPerf.logStage(context, "ZoomSR", zoomMs, zoomLabel)
+                                    }
+
+                                    val tGrade = System.currentTimeMillis()
+                                    val recipe = LightCraftAutoGrader.analyze(workBmp, currentZoom)
+                                    val gradeMs = System.currentTimeMillis() - tGrade
+                                    AgentPerf.logStage(context, "AutoGrade", gradeMs)
+
+                                    val enhanced = EnhancerEngine.enhanceIfModelPresent(context, workBmp)
+                                    val finalBmp = enhanced.bitmap
+
+                                    // Archive processed output via WorkManager
+                                    val cacheFile = File(context.cacheDir, "proc_$stamp.jpg")
+                                    FileOutputStream(cacheFile).use { out ->
+                                        finalBmp.compress(Bitmap.CompressFormat.JPEG, 95, out)
+                                    }
+                                    BurstProcessWorker.enqueue(context, cacheFile)
+
+                                    val totalMs = captureMs + toneMs + zoomMs + gradeMs
+                                    val isoRead = activeController?.actualIso ?: 0
+                                    mainExecutor.execute {
+                                        lastSavedUri = uri
+                                        beforeBitmap = originalBmp
+                                        afterBitmap = finalBmp
+                                        statusText = "${finalBmp.width}x${finalBmp.height} | cap=${captureMs}ms tone=${toneMs}ms zoom=${zoomMs}ms | ISO=$isoRead | $zoomLabel\n${recipe.toSummary()}"
+                                    }
                                 }
                             }
 
@@ -336,5 +430,17 @@ fun CameraScreen() {
                 onDismiss = { showPreview = false }
             )
         }
+    }
+}
+
+@Composable
+private fun ToggleRow(label: String, checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(text = label, color = Color.White, fontSize = 12.sp)
+        Switch(checked = checked, onCheckedChange = onCheckedChange)
     }
 }
